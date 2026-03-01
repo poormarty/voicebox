@@ -41,6 +41,10 @@ data/projects/*
 data/voicebox.db
 !data/.gitkeep
 
+# Newsletter app data
+newsletter/data/*.db
+newsletter/data/audio/
+
 # Logs
 *.log
 logs/
