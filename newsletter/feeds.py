@@ -1,15 +1,27 @@
 """
 RSS feed fetching, discovery, and article storage.
+
+Uses Python's built-in xml.etree.ElementTree to parse RSS 2.0 and Atom 1.0
+feeds — no external feedparser dependency needed.
 """
 
-import feedparser
+import xml.etree.ElementTree as ET
 import requests
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Optional
 from urllib.parse import quote_plus, urlparse
 from sqlalchemy.orm import Session
 
 from .database import Feed, Article
+
+# XML namespaces used in feeds
+_NS = {
+    "atom":    "http://www.w3.org/2005/Atom",
+    "content": "http://purl.org/rss/1.0/modules/content/",
+    "dc":      "http://purl.org/dc/elements/1.1/",
+    "media":   "http://search.yahoo.com/mrss/",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -77,40 +89,127 @@ _CURATED: dict[str, list[dict]] = {
 # Date parsing
 # --------------------------------------------------------------------------- #
 
-def _parse_date(entry) -> Optional[datetime]:
-    import time as _time
-    for attr in ("published_parsed", "updated_parsed", "created_parsed"):
-        t = getattr(entry, attr, None)
-        if t:
-            try:
-                return datetime.fromtimestamp(_time.mktime(t))
-            except Exception:
-                pass
+def _parse_date_str(date_str: str) -> Optional[datetime]:
+    """Parse an RFC-2822 or ISO-8601 date string into a datetime."""
+    if not date_str:
+        return None
+    date_str = date_str.strip()
+    # RFC-2822 (common in RSS)
+    try:
+        return parsedate_to_datetime(date_str).replace(tzinfo=None)
+    except Exception:
+        pass
+    # ISO-8601 / Atom (strip timezone for simplicity)
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(date_str[:19], fmt)
+        except ValueError:
+            pass
     return None
+
+
+def _xml_text(el, *tags) -> str:
+    """Return text of the first matching sub-element, or ''."""
+    for tag in tags:
+        child = el.find(tag, _NS)
+        if child is not None and child.text:
+            return child.text.strip()
+    return ""
+
+
+def _parse_feed_xml(xml_bytes: bytes, url: str) -> dict:
+    """
+    Parse raw RSS 2.0 or Atom 1.0 XML bytes into a normalised dict.
+    Returns: {url, title, description, entry_count, entries}
+    Each entry is a dict: {title, link, summary, published}
+    """
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise ValueError(f"XML parse error: {exc}")
+
+    entries: list[dict] = []
+
+    # ---- Atom 1.0 --------------------------------------------------------- #
+    atom_ns = _NS["atom"]
+    if root.tag == f"{{{atom_ns}}}feed" or root.tag == "feed":
+        ns = f"{{{atom_ns}}}" if root.tag.startswith("{") else ""
+        title = _xml_text(root, f"{ns}title") or url
+        desc  = _xml_text(root, f"{ns}subtitle")
+        for entry in root.findall(f"{ns}entry"):
+            link_el = entry.find(f"{ns}link")
+            link = ""
+            if link_el is not None:
+                link = link_el.get("href", "") or link_el.text or ""
+            content = (
+                _xml_text(entry, f"{ns}content")
+                or _xml_text(entry, f"{ns}summary")
+            )
+            entries.append({
+                "title":     _xml_text(entry, f"{ns}title") or "Untitled",
+                "link":      link.strip(),
+                "summary":   content,
+                "published": _xml_text(entry, f"{ns}updated", f"{ns}published"),
+            })
+
+    # ---- RSS 2.0 ---------------------------------------------------------- #
+    else:
+        channel = root.find("channel") or root
+        title = _xml_text(channel, "title") or url
+        desc  = _xml_text(channel, "description")
+        content_ns = _NS["content"]
+        for item in channel.findall("item"):
+            content = (
+                _xml_text(item, f"{{{content_ns}}}encoded")
+                or _xml_text(item, "description")
+            )
+            entries.append({
+                "title":     _xml_text(item, "title") or "Untitled",
+                "link":      _xml_text(item, "link"),
+                "summary":   content,
+                "published": _xml_text(item, "pubDate"),
+            })
+
+    if not entries:
+        raise ValueError(f"No entries found in feed: {url}")
+
+    return {
+        "url":         url,
+        "title":       title,
+        "description": desc,
+        "entry_count": len(entries),
+        "entries":     entries,
+    }
 
 
 # --------------------------------------------------------------------------- #
 # Feed info / validation
 # --------------------------------------------------------------------------- #
 
+_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; NewsletterBot/1.0)"}
+
+
 def fetch_feed_info(url: str, timeout: int = 10) -> dict:
     """
-    Parse a URL as an RSS/Atom feed.
+    Fetch and parse a URL as an RSS/Atom feed.
     Returns dict with keys: url, title, description, entry_count, entries.
     Raises ValueError if the URL cannot be parsed as a valid feed.
     """
-    parsed = feedparser.parse(url)
-    if parsed.bozo and not parsed.entries:
-        raise ValueError(f"Not a valid RSS/Atom feed: {url}")
+    try:
+        resp = requests.get(url, timeout=timeout, headers=_HEADERS)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise ValueError(f"Could not fetch feed: {exc}")
 
-    feed_meta = parsed.feed
-    return {
-        "url": url,
-        "title": feed_meta.get("title") or url,
-        "description": feed_meta.get("description") or feed_meta.get("subtitle", ""),
-        "entry_count": len(parsed.entries),
-        "entries": parsed.entries,
-    }
+    content_type = resp.headers.get("Content-Type", "")
+    raw = resp.content
+
+    # Reject obvious HTML pages that aren't feeds
+    if b"<html" in raw[:500].lower() and b"<rss" not in raw[:500].lower() and b"<feed" not in raw[:500].lower():
+        raise ValueError(f"URL returned an HTML page, not a feed: {url}")
+
+    return _parse_feed_xml(raw, url)
 
 
 # --------------------------------------------------------------------------- #
@@ -119,32 +218,28 @@ def fetch_feed_info(url: str, timeout: int = 10) -> dict:
 
 def store_articles(db: Session, feed: Feed, entries: list) -> int:
     """
-    Persist new articles from feedparser entries.
+    Persist new articles from parsed feed entries (list of dicts).
     Returns the number of new articles stored.
     """
     new_count = 0
     for entry in entries:
-        url = entry.get("link", "").strip()
+        url = (entry.get("link") or "").strip()
         if not url:
             continue
 
         if db.query(Article).filter(Article.url == url).first():
             continue
 
-        raw_content = (
-            (entry.get("content") or [{}])[0].get("value", "")
-            or entry.get("summary", "")
-            or entry.get("description", "")
-        )
+        raw_content = entry.get("summary") or entry.get("description") or ""
 
         # Strip HTML to plain text for later summarisation
         plain = _strip_html(raw_content)
 
         article = Article(
             feed_id=feed.id,
-            title=entry.get("title", "Untitled").strip(),
+            title=(entry.get("title") or "Untitled").strip(),
             url=url,
-            published_at=_parse_date(entry),
+            published_at=_parse_date_str(entry.get("published") or ""),
             content=plain[:12_000],
         )
         db.add(article)

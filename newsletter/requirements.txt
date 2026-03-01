@@ -1,8 +1,7 @@
 # Gradio UI
 gradio>=4.0.0
 
-# RSS feed parsing
-feedparser>=6.0.0
+# RSS feed parsing (built-in xml.etree used; no feedparser needed)
 
 # Job scheduling
 apscheduler>=3.10.0

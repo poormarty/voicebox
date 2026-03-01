@@ -535,12 +535,14 @@ def tab4_check_voicebox(url: str):
 # Gradio interface
 # --------------------------------------------------------------------------- #
 
+_LAUNCH_KWARGS: dict = {
+    "theme": gr.themes.Soft(primary_hue="violet"),
+    "css": ".gradio-container { max-width: 960px !important; }",
+}
+
+
 def build_ui() -> gr.Blocks:
-    with gr.Blocks(
-        title="RSS Newsletter Builder",
-        theme=gr.themes.Soft(primary_hue="violet"),
-        css=".gradio-container { max-width: 960px !important; }",
-    ) as demo:
+    with gr.Blocks(title="RSS Newsletter Builder") as demo:
 
         gr.Markdown(
             """
@@ -738,7 +740,6 @@ def build_ui() -> gr.Blocks:
                 label="Episode Script",
                 lines=14,
                 interactive=False,
-                show_copy_button=True,
             )
             audio_player = gr.Audio(label="Episode Audio", interactive=False)
 
@@ -943,4 +944,9 @@ if __name__ == "__main__":
     _startup()
 
     demo = build_ui()
-    demo.launch(server_name=args.host, server_port=args.port, share=args.share)
+    demo.launch(
+        server_name=args.host,
+        server_port=args.port,
+        share=args.share,
+        **_LAUNCH_KWARGS,
+    )
