@@ -425,3 +425,242 @@ def get_topics(db: Session) -> list[str]:
     """Return sorted list of distinct topic tags in the feeds table."""
     rows = db.query(Feed.topic).distinct().all()
     return sorted({r.topic for r in rows if r.topic})
+
+
+# --------------------------------------------------------------------------- #
+# Full article content fetching
+# --------------------------------------------------------------------------- #
+
+# CSS-selector priority list for extracting body text from article pages.
+_CONTENT_SELECTORS = [
+    "article",
+    "main",
+    "[role='main']",
+    ".article-body",
+    ".article-content",
+    ".post-content",
+    ".entry-content",
+    ".story-body",
+    ".content-body",
+    "#article-body",
+    "#main-content",
+    ".post-body",
+]
+
+# Tags to strip before extracting text (noise / chrome elements)
+_NOISE_TAGS = [
+    "script", "style", "nav", "header", "footer",
+    "aside", "figure", "figcaption", "noscript",
+    "button", "form", "iframe",
+]
+
+
+def fetch_full_article(url: str, timeout: int = 12) -> str:
+    """
+    Fetch the full plain-text body of an article URL.
+
+    Uses a cascade of CSS selectors to find the main content block.
+    Returns an empty string on any error (caller falls back to RSS summary).
+    """
+    try:
+        resp = requests.get(url, timeout=timeout, headers=_HEADERS)
+        resp.raise_for_status()
+    except Exception:
+        return ""
+
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(resp.content, "html.parser")
+
+        # Strip noisy elements in-place
+        for tag in soup.find_all(_NOISE_TAGS):
+            tag.decompose()
+
+        # Try semantic selectors first
+        for sel in _CONTENT_SELECTORS:
+            el = soup.select_one(sel)
+            if el:
+                text = el.get_text(separator=" ")
+                words = text.split()
+                if len(words) > 80:      # must contain meaningful content
+                    return " ".join(words)[:15_000]
+
+        # Fallback: entire body
+        body = soup.find("body")
+        if body:
+            text = body.get_text(separator=" ")
+            return " ".join(text.split())[:15_000]
+
+    except Exception:
+        pass
+
+    return ""
+
+
+def enrich_articles(
+    db: Session,
+    articles: list,
+    max_workers: int = 3,
+) -> int:
+    """
+    Fetch full article content for articles whose stored text is thin
+    (shorter than 120 words, which is typical for RSS-only summaries).
+
+    Returns the count of articles that were enriched.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    to_fetch = [a for a in articles if len((a.content or "").split()) < 120]
+    if not to_fetch:
+        return 0
+
+    updated = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_article = {
+            pool.submit(fetch_full_article, a.url): a for a in to_fetch
+        }
+        for future in as_completed(future_to_article):
+            article = future_to_article[future]
+            try:
+                content = future.result()
+                if content and len(content.split()) > 80:
+                    article.content = content
+                    updated += 1
+            except Exception:
+                pass
+
+    if updated:
+        db.commit()
+    return updated
+
+
+# --------------------------------------------------------------------------- #
+# OPML import / export
+# --------------------------------------------------------------------------- #
+
+def _xml_escape(s: str) -> str:
+    return (
+        s.replace("&", "&amp;")
+         .replace('"', "&quot;")
+         .replace("<", "&lt;")
+         .replace(">", "&gt;")
+    )
+
+
+def export_opml(db: Session) -> str:
+    """
+    Serialise all active subscribed feeds to an OPML 2.0 XML string,
+    grouped by topic folder.
+    """
+    from collections import defaultdict
+
+    feeds = (
+        db.query(Feed)
+        .filter(Feed.is_active == True)
+        .order_by(Feed.topic, Feed.title)
+        .all()
+    )
+
+    by_topic: dict[str, list] = defaultdict(list)
+    for feed in feeds:
+        by_topic[feed.topic or "General"].append(feed)
+
+    date_str = datetime.utcnow().strftime("%a, %d %b %Y %H:%M:%S +0000")
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<opml version="2.0">',
+        "  <head>",
+        "    <title>Newsletter Feeds</title>",
+        f"    <dateCreated>{date_str}</dateCreated>",
+        "  </head>",
+        "  <body>",
+    ]
+
+    for topic, topic_feeds in sorted(by_topic.items()):
+        t = _xml_escape(topic)
+        lines.append(f'    <outline title="{t}" text="{t}">')
+        for feed in topic_feeds:
+            title = _xml_escape(feed.title or feed.url)
+            url = _xml_escape(feed.url)
+            lines.append(
+                f'      <outline type="rss" title="{title}" text="{title}"'
+                f' xmlUrl="{url}"/>'
+            )
+        lines.append("    </outline>")
+
+    lines += ["  </body>", "</opml>"]
+    return "\n".join(lines)
+
+
+def import_opml(content: bytes, db: Session) -> tuple[int, int, list[str]]:
+    """
+    Parse an OPML file and subscribe to each RSS feed found.
+
+    Handles both flat feeds and category-folder nesting.
+    Returns (added_count, skipped_count, error_messages).
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid OPML XML: {exc}")
+
+    body = root.find("body")
+    if body is None:
+        raise ValueError("OPML file has no <body> element.")
+
+    added = 0
+    skipped = 0
+    errors: list[str] = []
+
+    def _process(outline, category: str = "General") -> None:
+        nonlocal added, skipped
+
+        xml_url = (outline.get("xmlUrl") or outline.get("url") or "").strip()
+
+        if xml_url:
+            # This is a feed entry
+            if db.query(Feed).filter(Feed.url == xml_url).first():
+                skipped += 1
+                return
+
+            title = (
+                outline.get("title") or outline.get("text") or xml_url
+            )
+            feed = Feed(url=xml_url, title=title, topic=category)
+            db.add(feed)
+            try:
+                db.flush()
+                # Best-effort: pre-fetch articles
+                try:
+                    info = fetch_feed_info(xml_url, timeout=10)
+                    if info.get("title"):
+                        feed.title = info["title"]
+                    if info.get("description"):
+                        feed.description = info["description"]
+                    store_articles(db, feed, info.get("entries", []))
+                except Exception:
+                    pass
+                added += 1
+            except Exception as exc:
+                db.rollback()
+                errors.append(f"{xml_url}: {exc}")
+        else:
+            # Category folder — recurse into children
+            cat = (
+                outline.get("title") or outline.get("text") or category
+            )
+            for child in outline.findall("outline"):
+                _process(child, category=cat)
+
+    for outline in body.findall("outline"):
+        _process(outline)
+
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        errors.append(f"Commit failed: {exc}")
+
+    return added, skipped, errors

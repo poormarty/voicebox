@@ -2,10 +2,11 @@
 RSS Newsletter / Podcast Builder — Gradio UI
 
 Tabs:
-  1. My Feeds      — add, remove and manage RSS feed subscriptions
+  1. My Feeds      — add, remove, OPML import/export and manage RSS subscriptions
   2. Discover      — search for feeds by topic / keyword
   3. Generate      — build a podcast episode from recent articles
-  4. Settings      — SMTP config, voice selection, recurring schedule
+  4. History       — browse, replay and re-send past episodes
+  5. Settings      — SMTP config, voice selection, recurring schedule
 
 Run:
     cd /home/user/voicebox/newsletter
@@ -285,6 +286,7 @@ def tab3_generate(
     voice_label: str,
     voicebox_url: str,
     generate_audio: bool,
+    fetch_full: bool = False,
     progress=gr.Progress(),
 ):
     db = get_session()
@@ -304,6 +306,12 @@ def tab3_generate(
                 None,
                 "No articles available.",
             )
+
+        if fetch_full:
+            progress(0.10, desc="Fetching full article text…")
+            enriched = feed_lib.enrich_articles(db, articles)
+            if enriched:
+                progress(0.14, desc=f"Enriched {enriched} article(s) with full text.")
 
         progress(0.15, desc="Summarising articles…")
 
@@ -532,6 +540,164 @@ def tab4_check_voicebox(url: str):
 
 
 # --------------------------------------------------------------------------- #
+# OPML helpers (Tab 1)
+# --------------------------------------------------------------------------- #
+
+def tab1_export_opml():
+    """Write all subscribed feeds to a temp OPML file and return its path."""
+    import tempfile
+    db = get_session()
+    try:
+        opml_str = feed_lib.export_opml(db)
+        tmp = tempfile.NamedTemporaryFile(
+            suffix=".opml", delete=False, mode="w", encoding="utf-8"
+        )
+        tmp.write(opml_str)
+        tmp.close()
+        return tmp.name, f"Exported {db.query(Feed).count()} feed(s)."
+    except Exception as exc:
+        return None, f"Export failed: {exc}"
+    finally:
+        db.close()
+
+
+def tab1_import_opml(file_obj):
+    """Import feeds from an uploaded OPML file."""
+    if file_obj is None:
+        return "No file selected.", _feed_rows()
+
+    db = get_session()
+    try:
+        # Gradio 6 passes the file path as a string
+        path = file_obj if isinstance(file_obj, str) else getattr(file_obj, "name", str(file_obj))
+        content = Path(path).read_bytes()
+        added, skipped, errors = feed_lib.import_opml(content, db)
+        msg = f"Imported {added} new feed(s)"
+        if skipped:
+            msg += f", {skipped} already subscribed"
+        if errors:
+            msg += f". Errors: {'; '.join(errors[:3])}"
+        return msg, _feed_rows()
+    except ValueError as exc:
+        return f"Invalid OPML: {exc}", _feed_rows()
+    except Exception as exc:
+        return f"Import failed: {exc}", _feed_rows()
+    finally:
+        db.close()
+
+
+# --------------------------------------------------------------------------- #
+# Episode history helpers (Tab 4)
+# --------------------------------------------------------------------------- #
+
+def _history_rows() -> pd.DataFrame:
+    db = get_session()
+    try:
+        episodes = db.query(Episode).order_by(Episode.generated_at.desc()).all()
+        data = []
+        for ep in episodes:
+            has_audio = bool(ep.audio_path and Path(ep.audio_path).is_file())
+            data.append({
+                "Date": ep.generated_at.strftime("%Y-%m-%d %H:%M") if ep.generated_at else "",
+                "Title": ep.title or "",
+                "Period": ep.period_label or "",
+                "Topics": ep.topics or "All",
+                "Audio": "✓" if has_audio else "—",
+                "ID": ep.id,
+            })
+        return pd.DataFrame(data, columns=["Date", "Title", "Period", "Topics", "Audio", "ID"])
+    finally:
+        db.close()
+
+
+def tab_hist_select(df: pd.DataFrame, evt: gr.SelectData):
+    """Load script and audio for the clicked episode row."""
+    try:
+        row_idx = evt.index[0]
+        episode_id = str(df.iloc[row_idx]["ID"])
+    except Exception:
+        return "", None, "", gr.update()
+
+    db = get_session()
+    try:
+        ep = db.query(Episode).filter(Episode.id == episode_id).first()
+        if not ep:
+            return "", None, "Episode not found.", gr.update()
+        audio = ep.audio_path if (ep.audio_path and Path(ep.audio_path).is_file()) else None
+        return ep.script or "", audio, f"Loaded: {ep.title}", gr.update(value=episode_id)
+    finally:
+        db.close()
+
+
+def tab_hist_resend(episode_id: str):
+    """Re-send a historical episode via email using saved settings."""
+    if not episode_id:
+        return "No episode selected."
+
+    db = get_session()
+    try:
+        ep = db.query(Episode).filter(Episode.id == episode_id).first()
+        if not ep:
+            return "Episode not found."
+
+        settings = load_all_settings(db)
+        recipients_raw = settings.get("recipient_emails", "")
+        recipients = [r.strip() for r in recipients_raw.split(",") if r.strip()]
+        if not recipients:
+            return "No recipient emails configured — go to Settings."
+
+        smtp_cfg = {
+            "smtp_host": settings.get("smtp_host", ""),
+            "smtp_port": settings.get("smtp_port", "587"),
+            "smtp_user": settings.get("smtp_user", ""),
+            "smtp_password": settings.get("smtp_password", ""),
+            "from_email": settings.get("from_email", ""),
+        }
+        if not smtp_cfg["smtp_host"]:
+            return "SMTP not configured — go to Settings."
+
+        hours = {"Daily": 24, "Weekly": 168, "Monthly": 720}.get(ep.period_label or "Weekly", 168)
+        articles = feed_lib.get_articles(db, period_hours=hours, max_articles=10)
+        html = email_lib.build_html_email(
+            articles,
+            period_label=ep.period_label or "Weekly",
+            episode_audio_attached=bool(ep.audio_path and Path(ep.audio_path).is_file()),
+        )
+        audio_path = Path(ep.audio_path) if ep.audio_path else None
+        date_str = ep.generated_at.strftime("%B %d, %Y") if ep.generated_at else datetime.now().strftime("%B %d, %Y")
+        subject = f"Your {ep.period_label or 'Weekly'} News Digest – {date_str}"
+        email_lib.send_email(smtp_cfg, recipients, subject, html, audio_path)
+        return f"Re-sent to: {', '.join(recipients)}"
+    except Exception as exc:
+        return f"Failed: {exc}"
+    finally:
+        db.close()
+
+
+def tab_hist_delete(episode_id: str):
+    """Delete the selected episode and its audio file."""
+    if not episode_id:
+        return "No episode selected.", _history_rows()
+
+    db = get_session()
+    try:
+        ep = db.query(Episode).filter(Episode.id == episode_id).first()
+        if not ep:
+            return "Episode not found.", _history_rows()
+        title = ep.title
+        if ep.audio_path:
+            try:
+                Path(ep.audio_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+        db.delete(ep)
+        db.commit()
+        return f"Deleted: {title}", _history_rows()
+    finally:
+        db.close()
+
+
+# --------------------------------------------------------------------------- #
 # Gradio interface
 # --------------------------------------------------------------------------- #
 
@@ -603,6 +769,22 @@ def build_ui() -> gr.Blocks:
                     )
                     remove_btn = gr.Button("Remove", variant="stop", scale=1)
 
+            with gr.Accordion("📂 OPML Import / Export", open=False):
+                gr.Markdown(
+                    "Import an OPML file from any RSS reader (Feedly, NetNewsWire, etc.) "
+                    "or export your current subscriptions."
+                )
+                with gr.Row():
+                    opml_file_in = gr.File(
+                        label="Import OPML file",
+                        file_types=[".opml", ".xml"],
+                        scale=3,
+                    )
+                    import_opml_btn = gr.Button("⬆ Import", scale=1)
+                with gr.Row():
+                    export_opml_btn = gr.Button("⬇ Export OPML", scale=1)
+                    opml_file_out = gr.File(label="Download", interactive=False, scale=3)
+
             feeds_status = gr.Textbox(label="Status", interactive=False, lines=2)
 
             # Events
@@ -629,6 +811,15 @@ def build_ui() -> gr.Blocks:
                 fn=tab1_select_feed,
                 inputs=[feeds_df],
                 outputs=[remove_url],
+            )
+            import_opml_btn.click(
+                fn=tab1_import_opml,
+                inputs=[opml_file_in],
+                outputs=[feeds_status, feeds_df],
+            )
+            export_opml_btn.click(
+                fn=tab1_export_opml,
+                outputs=[opml_file_out, feeds_status],
             )
 
         # ------------------------------------------------------------------- #
@@ -726,10 +917,17 @@ def build_ui() -> gr.Blocks:
                 )
                 refresh_voices_btn = gr.Button("↻ Voices", scale=1)
 
-            gen_audio_cb = gr.Checkbox(
-                label="Generate audio (requires Voicebox running with a voice profile)",
-                value=True,
-            )
+            with gr.Row():
+                gen_audio_cb = gr.Checkbox(
+                    label="Generate audio (requires Voicebox running with a voice profile)",
+                    value=True,
+                    scale=2,
+                )
+                full_fetch_cb = gr.Checkbox(
+                    label="Fetch full article text (slower, richer summaries)",
+                    value=False,
+                    scale=2,
+                )
 
             with gr.Row():
                 fetch_btn = gr.Button("🔄 Fetch Latest Articles First")
@@ -761,7 +959,7 @@ def build_ui() -> gr.Blocks:
                 fn=tab3_generate,
                 inputs=[
                     period_radio, topic_ms, max_stories_sl,
-                    voice_dd, voicebox_url_gen, gen_audio_cb,
+                    voice_dd, voicebox_url_gen, gen_audio_cb, full_fetch_cb,
                 ],
                 outputs=[script_box, audio_player, gen_status],
             )
@@ -772,7 +970,60 @@ def build_ui() -> gr.Blocks:
             )
 
         # ------------------------------------------------------------------- #
-        # Tab 4 — Settings & Schedule
+        # Tab 4 — Episode History
+        # ------------------------------------------------------------------- #
+        with gr.Tab("Episode History"):
+            gr.Markdown("### Past episodes — click a row to load its script and audio.")
+
+            hist_episode_id = gr.State("")   # tracks selected episode ID
+
+            with gr.Row():
+                hist_refresh_btn = gr.Button("🔄 Refresh")
+
+            hist_df = gr.Dataframe(
+                value=_history_rows(),
+                headers=["Date", "Title", "Period", "Topics", "Audio", "ID"],
+                interactive=False,
+                wrap=True,
+                label="Episodes",
+            )
+
+            hist_script = gr.Textbox(
+                label="Script",
+                lines=12,
+                interactive=False,
+            )
+            hist_audio = gr.Audio(label="Audio", interactive=False)
+
+            with gr.Row():
+                hist_resend_btn = gr.Button("📧 Re-send Email")
+                hist_delete_btn = gr.Button("🗑️ Delete Episode", variant="stop")
+
+            hist_status = gr.Textbox(label="Status", interactive=False)
+
+            # Events
+            hist_refresh_btn.click(
+                fn=_history_rows,
+                outputs=[hist_df],
+            )
+            hist_df.select(
+                fn=tab_hist_select,
+                inputs=[hist_df],
+                outputs=[hist_script, hist_audio, hist_status, hist_episode_id],
+            )
+            hist_resend_btn.click(
+                fn=tab_hist_resend,
+                inputs=[hist_episode_id],
+                outputs=[hist_status],
+            )
+            hist_delete_btn.click(
+                fn=tab_hist_delete,
+                inputs=[hist_episode_id],
+                outputs=[hist_status, hist_df],
+            )
+
+        # ------------------------------------------------------------------- #
+        # Tab 5 — Settings & Schedule
         # ------------------------------------------------------------------- #
         with gr.Tab("Settings & Schedule"):
 
